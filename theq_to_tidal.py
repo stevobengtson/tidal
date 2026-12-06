@@ -31,8 +31,9 @@ Usage:
     # Why was a song not found (or matched to the wrong version)?
     python theq_to_tidal.py --explain "Black Sabbath - War Pigs"
 
-Shares the login token file (~/.tidal_session.json) with
-tidal_clear_favourites.py. Requires tidalapi >= 0.8.0 (tested against 0.8.11).
+Shares the login token file (~/.tidal_session.json) with the other
+scripts. Matching and TIDAL helpers live in tidal_common.py.
+Requires tidalapi >= 0.8.0 (tested against 0.8.11).
 """
 
 from __future__ import annotations
@@ -43,10 +44,8 @@ import logging
 import re
 import sys
 import time
-import unicodedata
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
-from difflib import SequenceMatcher
 from pathlib import Path
 
 try:
@@ -54,13 +53,31 @@ try:
 except ImportError:
     sys.exit("requests is not installed. Run: pip install requests")
 
-try:
-    import tidalapi
-    from tidalapi.exceptions import TooManyRequests
-except ImportError:
-    sys.exit("tidalapi is not installed. Run: pip install tidalapi")
+import tidalapi
 
-SESSION_FILE = Path.home() / ".tidal_session.json"
+from tidal_common import (
+    ADD_CHUNK,
+    DEFAULT_DELAY,
+    MIN_ARTIST_SCORE,
+    MIN_TITLE_SCORE,
+    SEARCH_LIMIT,
+    SUFFIX_RE,
+    UNWANTED_RE,
+    TrackSearch,
+    artist_score,
+    core_title,
+    describe,
+    find_playlist,
+    login,
+    norm,
+    playlist_tracks,
+    song_title,
+    title_score,
+    unwanted_reason,
+    with_retry,
+    words_to_digits,
+)
+
 STATE_FILE = Path(__file__).resolve().parent / "theq_state.json"
 
 STATION_API = "https://www.theq.fm/api/v1/music/broadcastHistory"
@@ -69,105 +86,25 @@ STATION_TZ = "America/Vancouver"
 MAX_DAYS = 7  # the station only exposes today plus the previous 6 days
 
 DEFAULT_PLAYLIST = "The Q"
-SEARCH_LIMIT = 25
-ADD_CHUNK = 50
-DEFAULT_DELAY = 0.35  # seconds between TIDAL calls; TIDAL publishes no limits
-MAX_RETRIES = 5
+PLAYLIST_DESCRIPTION = "Songs played on 100.3 The Q! — synced from theq.fm/playlist"
 EXPLAIN_TOP = 5  # results per search shown by --explain
 RETRY_MISSING_DAYS = 14
-
-# Minimum similarity (0-1) for a TIDAL result to count as the same song.
-MIN_TITLE_SCORE = 0.85
-MIN_ARTIST_SCORE = 0.80
 
 log = logging.getLogger("theq-to-tidal")
 
 
 # --------------------------------------------------------------------------
-# Text normalisation and version detection
+# Station titles
 # --------------------------------------------------------------------------
 
-# Words that mark a recording as something other than the studio original.
-_UNWANTED = (
-    r"live|unplugged|acoustic|demo|remix|re-?mix|karaoke|instrumental|cover|"
-    r"tribute|re-?recorded|rehearsal|session|in concert|commentary|"
-    r"sped up|slowed|lullaby|8-bit|piano version|orchestral|symphonic|"
-    r"club mix|dub|extended mix|a cappella|acapella"
-)
-UNWANTED_RE = re.compile(rf"\b(?:{_UNWANTED})\b", re.I)
-
-# Albums whose name says they are live recordings or tribute/karaoke sets.
-LIVE_ALBUM_RE = re.compile(
-    r"\blive\b\s*(?:at|in|from|on|!|$)|^live\b|\(live\)|\[live\]|unplugged|"
-    r"in concert|mtv|bbc sessions|karaoke|tribute|made famous|"
-    r"as performed by|in the style of",
-    re.I,
-)
-
 # Compilations are acceptable but a studio album or single is preferred.
+REPRISE_RE = re.compile(r"\breprise\b", re.I)
+
 COMPILATION_RE = re.compile(
     r"greatest hits|best of|\bhits\b|collection|anthology|essential|"
     r"\bgold\b|definitive|ultimate|decade|singles|now that'?s|various",
     re.I,
 )
-
-# Bracketed or " - " suffixes, e.g. "Song (Live)", "Song - 2011 Remaster".
-_SUFFIX_RE = re.compile(r"\s*[\(\[][^\)\]]*[\)\]]|\s+-\s+.*$")
-
-
-_NUMBERS = {
-    w: str(i)
-    for i, w in enumerate(
-        "zero one two three four five six seven eight nine ten eleven twelve "
-        "thirteen fourteen fifteen sixteen seventeen eighteen nineteen twenty".split()
-    )
-}
-# Spellings radio logs and TIDAL disagree on; mapped on both sides.
-_SPELLINGS = {"tonite": "tonight", "nite": "night", "thru": "through", "n": "and"}
-_NUMBER_WORD_RE = re.compile(rf"\b({'|'.join(_NUMBERS)})\b", re.I)
-
-
-def norm(text: str | None) -> str:
-    """Lower-case, strip accents and punctuation, drop a leading 'the'.
-
-    Also makes "R.E.M." equal "REM", "Three" equal "3" and "Tonite" equal
-    "Tonight", so the station's spelling and TIDAL's compare equal.
-    """
-    if not text:
-        return ""
-    text = unicodedata.normalize("NFKD", text)
-    text = "".join(c for c in text if not unicodedata.combining(c))
-    text = text.lower().replace("&", " and ").replace("’", "'")
-    # \w keeps letters from any script, so a title in Japanese or Cyrillic
-    # does not collapse to an empty string.
-    text = re.sub(r"[^\w ]+|_", " ", text.replace("'", ""))
-    text = re.sub(r"\s+", " ", text).strip()
-    # Join runs of single letters: "r e m" -> "rem", "b b king" -> "bb king".
-    text = re.sub(r"\b(\w) (?=\w\b)", r"\1", text)
-    words = [_SPELLINGS.get(w, _NUMBERS.get(w, w)) for w in text.split()]
-    return re.sub(r"^the ", "", " ".join(words))
-
-
-def words_to_digits(text: str) -> str:
-    """'Three Dressed Up As A Nine' -> '3 Dressed Up As A 9' (for searching)."""
-    return _NUMBER_WORD_RE.sub(lambda m: _NUMBERS[m.group(1).lower()], text)
-
-
-def core_title(title: str | None) -> str:
-    """Title without any bracketed or dashed suffix, normalised.
-
-    "(Don't Fear) The Reaper" keeps "The Reaper"; that is fine because both
-    sides of every comparison go through the same function.
-    """
-    return norm(_SUFFIX_RE.sub("", title or "")) or norm(title)
-
-
-def title_variants(title: str, split_medley: bool = False) -> set[str]:
-    variants = {norm(title), core_title(title)}
-    if split_medley and "/" in title:
-        # TIDAL titles like "War Pigs / Luke's Wall" should match "War Pigs".
-        variants.add(core_title(title.split("/")[0]))
-    return {v for v in variants if v}
 
 
 def split_medley(title: str) -> list[str]:
@@ -195,88 +132,6 @@ def strip_unwanted_markers(title: str) -> str:
     cleaned = re.sub(r"\s*[\(\[][^\)\]]*[\)\]]", drop, title)
     cleaned = re.sub(r"\s+-\s+.*$", drop, cleaned)
     return cleaned.strip() or title.strip()
-
-
-def similarity(a: str, b: str) -> float:
-    if not a or not b:
-        return 0.0
-    if a == b:
-        return 1.0
-    return SequenceMatcher(None, a, b).ratio()
-
-
-_ARTIST_JOIN_RE = re.compile(r"\b(?:and|with|feat|featuring|ft|vs|x)\b|,")
-
-
-def artist_score(station_artist: str, track) -> float:
-    """How well a TIDAL track's artists match the station's artist string.
-
-    Handles the station truncating long names ("Bob Seger And The Silver
-    Bullet Ba"), dropping "The" ("Beatles"), shortening names ("Sweeney Todd"
-    for "The Nick Gilder Sweeney Todd Group") and joint credits ("U2 With Bb
-    King" vs. a track credited to "U2" and "B.B. King").
-    """
-    wanted = norm(station_artist)
-    wanted_parts = {p.strip() for p in _ARTIST_JOIN_RE.split(wanted) if p.strip()}
-    wanted_parts = {re.sub(r"^the ", "", p) for p in wanted_parts}
-    names = [a.name for a in (getattr(track, "artists", None) or []) if a.name]
-    if not names and getattr(track, "artist", None):
-        names = [track.artist.name]
-    candidates = [norm(n) for n in names]
-    candidates.append(norm(" and ".join(names)))
-
-    best = 0.0
-    for cand in filter(None, candidates):
-        if cand == wanted:
-            return 1.0
-        if cand in wanted_parts:
-            best = max(best, 0.95)  # one of several credited artists
-        shorter, longer = sorted((cand, wanted), key=len)
-        if len(shorter) >= 8 and longer.startswith(shorter):
-            best = max(best, 0.95)  # truncated name
-        if len(cand) >= 4 and re.search(rf"\b{re.escape(cand)}\b", wanted):
-            best = max(best, 0.9)  # "Paul McCartney & Wings" vs "Wings"
-        if len(wanted) >= 6 and re.search(rf"\b{re.escape(wanted)}\b", cand):
-            best = max(best, 0.9)  # "Sweeney Todd" vs "Nick Gilder Sweeney Todd Group"
-        best = max(best, similarity(cand, wanted))
-    return best
-
-
-def title_score(station_title: str, track) -> float:
-    wanted = title_variants(station_title)
-    found = title_variants(track.name or "", split_medley=True)
-    best = 0.0
-    for w in wanted:
-        for f in found:
-            best = max(best, similarity(w, f))
-            # The station cuts long titles short: "It's The End Of The World"
-            # for "...As We Know It (And I Feel Fine)". Compare the prefix,
-            # fuzzily, so "Tonight Is A Wonderful Time" finds "Tonite Is...".
-            if len(w) >= 12 and len(w.split()) >= 3 and len(f) > len(w):
-                best = max(best, 0.95 * similarity(w, f[: len(w)]))
-    # A title made only of symbols (e.g. "?" or "!!!") normalises to nothing.
-    return best
-
-
-def unwanted_reason(track, station_title: str) -> str | None:
-    """Why a TIDAL track is not a studio original, or None if it is fine."""
-    version = getattr(track, "version", None) or ""
-    if UNWANTED_RE.search(version):
-        return f"version '{version}'"
-
-    # Only look at the title's suffix: "Live And Let Die" or "Alive" are fine.
-    suffix = (track.name or "")[len(_SUFFIX_RE.sub("", track.name or "")) :]
-    if UNWANTED_RE.search(suffix):
-        return f"title '{track.name}'"
-
-    album = getattr(track, "album", None)
-    album_name = getattr(album, "name", "") or ""
-    # A song called "Live Forever" on an album also called that is fine.
-    if LIVE_ALBUM_RE.search(album_name) and core_title(station_title) not in norm(
-        album_name
-    ):
-        return f"album '{album_name}'"
-    return None
 
 
 # --------------------------------------------------------------------------
@@ -350,109 +205,11 @@ def fetch_station_plays(days: int) -> list[Play]:
 
 # --------------------------------------------------------------------------
 # TIDAL
-# --------------------------------------------------------------------------
-
-
-def with_retry(what: str, func, *args, **kwargs):
-    for attempt in range(MAX_RETRIES):
-        try:
-            return func(*args, **kwargs)
-        except TooManyRequests:
-            wait = 2 ** (attempt + 1)
-            log.warning("Rate limited while %s, waiting %ss", what, wait)
-            time.sleep(wait)
-    raise SystemExit(f"Gave up {what} after {MAX_RETRIES} rate-limited attempts")
-
-
-def login() -> tidalapi.Session:
-    """Log in, reusing a cached token file when one is present."""
-    session = tidalapi.Session()
-    try:
-        session.login_session_file(SESSION_FILE, do_pkce=False)
-    except Exception as exc:  # network failure, corrupt token file, etc.
-        raise SystemExit(f"Login failed: {exc}") from exc
-
-    if not session.check_login():
-        raise SystemExit(f"Login did not complete. Delete {SESSION_FILE} and retry.")
-
-    log.info("Logged in as user %s", session.user.id)
-    return session
-
-
-def find_playlist(
-    session: tidalapi.Session, name: str, playlist_id: str | None, create: bool
-):
-    if playlist_id:
-        playlist = session.playlist(playlist_id)
-        if not isinstance(playlist, tidalapi.UserPlaylist):
-            playlist = playlist.factory()
-        if not isinstance(playlist, tidalapi.UserPlaylist):
-            raise SystemExit(f"Playlist {playlist_id} is not one of your own playlists")
-        return playlist
-
-    matches = []
-    offset = 0
-    while True:
-        page = with_retry(
-            "listing playlists",
-            session.user.playlist_and_favorite_playlists,
-            offset=offset,
-            limit=50,
-        )
-        if not page:
-            break
-        matches += [
-            p
-            for p in page
-            if isinstance(p, tidalapi.UserPlaylist)
-            and (p.name or "").strip().lower() == name.strip().lower()
-        ]
-        if len(page) < 50:
-            break
-        offset += 50
-
-    if len(matches) > 1:
-        ids = ", ".join(p.id for p in matches)
-        raise SystemExit(
-            f"Found {len(matches)} playlists named '{name}' ({ids}); "
-            "pick one with --playlist-id"
-        )
-    if matches:
-        return matches[0]
-    if not create:
-        raise SystemExit(f"No playlist named '{name}' found (use --create to make it)")
-
-    log.info("Creating playlist '%s'", name)
-    return session.user.create_playlist(
-        name, "Songs played on 100.3 The Q! — synced from theq.fm/playlist"
-    )
-
-
-def playlist_tracks(playlist) -> list:
-    """All tracks currently in the playlist."""
-    tracks: list = []
-    offset = 0
-    while True:
-        page = with_retry(
-            "reading playlist", playlist.tracks, limit=100, offset=offset
-        )
-        if not page:
-            break
-        tracks += page
-        offset += len(page)
-    return tracks
 
 
 def track_key(track) -> str:
     artist = track.artist.name if getattr(track, "artist", None) else ""
-    return f"{norm(artist)}|{core_title(track.name)}"
-
-
-def describe(track) -> str:
-    artist = track.artist.name if getattr(track, "artist", None) else "?"
-    album = track.album.name if getattr(track, "album", None) else "?"
-    name = getattr(track, "full_name", None) or track.name
-    return f"{artist} - {name} [{album}]"
+    return f"{norm(artist)}|{core_title(song_title(track))}"
 
 
 def primary_artist(artist: str) -> str:
@@ -467,7 +224,7 @@ def is_live_reason(reason: str) -> bool:
     return bool(re.search(r"\blive\b|unplugged|in concert", reason, re.I))
 
 
-class Searcher:
+class Searcher(TrackSearch):
     """Finds studio versions on TIDAL, caching raw search results per run."""
 
     def __init__(
@@ -477,34 +234,13 @@ class Searcher:
         allow_live: bool = False,
         explain: bool = False,
     ):
-        self.session = session
-        self.delay = delay
+        super().__init__(session, delay, explain)
         self.allow_live = allow_live
-        self.explain = explain
-        self.calls = 0
-        self._results: dict[tuple[str, int], list] = {}
-
-    def _search(self, query: str, limit: int) -> list:
-        key = (query.lower(), limit)
-        if key not in self._results:
-            result = with_retry(
-                f"searching '{query}'",
-                self.session.search,
-                query,
-                models=[tidalapi.Track],
-                limit=limit,
-            )
-            self.calls += 1
-            time.sleep(self.delay)
-            self._results[key] = list(result.get("tracks") or [])
-            if self.explain:
-                print(f"  search '{query}': {len(self._results[key])} results")
-        return self._results[key]
 
     @staticmethod
     def _queries(artist: str, title: str) -> list[tuple[str, int]]:
         flat = title.replace("/", " ")
-        core = _SUFFIX_RE.sub("", title).strip().replace("/", " ") or flat
+        core = SUFFIX_RE.sub("", title).strip().replace("/", " ") or flat
         primary = primary_artist(artist)
         candidates = [
             f"{artist} {flat}",
@@ -540,7 +276,7 @@ class Searcher:
         live, live_rank = None, float("-inf")
 
         for query, limit in self._queries(artist, title):
-            results = self._search(query, limit)
+            results = self.search(query, limit)
             if self.explain:
                 print(f"    top results for '{query}':")
                 for track in results[:EXPLAIN_TOP]:
@@ -573,6 +309,11 @@ class Searcher:
                     rank -= 0.3
                 if album_type in ("SINGLE", "EP"):
                     rank -= 0.05
+                # "Song (Reprise)" shares the core title; prefer the song itself
+                # unless the station asked for the reprise.
+                full_name = getattr(track, "full_name", None) or track.name or ""
+                if REPRISE_RE.search(full_name) and not REPRISE_RE.search(title):
+                    rank -= 0.2
 
                 reason = unwanted_reason(track, title)
                 if reason is None and getattr(track, "available", True) is False:
@@ -730,7 +471,11 @@ def run(args: argparse.Namespace) -> int:
     state = load_state(args.state)
     session = login()
     playlist = find_playlist(
-        session, args.playlist, args.playlist_id, create=args.create
+        session,
+        args.playlist,
+        args.playlist_id,
+        create=args.create,
+        description=PLAYLIST_DESCRIPTION,
     )
     existing = playlist_tracks(playlist)
     log.info("Playlist '%s' has %d tracks", playlist.name, len(existing))
