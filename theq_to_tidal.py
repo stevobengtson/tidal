@@ -18,15 +18,20 @@ playlist. Safe to run repeatedly, e.g. from cron:
   * Search results are cached in theq_state.json next to this script, so
     later runs only search TIDAL for songs they have not seen before. Songs
     that could not be found are retried after RETRY_MISSING_DAYS.
+  * Run in a terminal, a review screen (theq_tui.py) lists the tracks before
+    they are added. Unchecked tracks are never offered again; songs not
+    found can be searched for by hand or ignored from then on. These
+    choices are kept in theq_state.json and also apply to cron runs.
 
 Usage:
-    pip install tidalapi requests
+    pip install tidalapi requests textual
 
     python theq_to_tidal.py --dry-run          # show what would be added
     python theq_to_tidal.py                    # add new songs to "The Q"
     python theq_to_tidal.py --days 1           # only today's plays
     python theq_to_tidal.py --playlist "Other" # different playlist name
     python theq_to_tidal.py --allow-live       # live version if no studio one
+    python theq_to_tidal.py --no-interactive   # no review screen
 
     # Why was a song not found (or matched to the wrong version)?
     python theq_to_tidal.py --explain "Black Sabbath - War Pigs"
@@ -139,6 +144,10 @@ def strip_unwanted_markers(title: str) -> str:
 # --------------------------------------------------------------------------
 
 
+def song_key(artist: str, title: str) -> str:
+    return f"{norm(artist)}|{core_title(title)}"
+
+
 @dataclass
 class Play:
     artist: str
@@ -148,14 +157,11 @@ class Play:
 
     @property
     def key(self) -> str:
-        return f"{norm(self.artist)}|{core_title(self.search_title)}"
+        return song_key(self.artist, self.search_title)
 
     @property
     def part_keys(self) -> list[str]:
-        return [
-            f"{norm(self.artist)}|{core_title(p)}"
-            for p in split_medley(self.search_title)
-        ]
+        return [song_key(self.artist, p) for p in split_medley(self.search_title)]
 
     def __str__(self) -> str:
         return f"{self.artist} - {self.title}"
@@ -393,9 +399,16 @@ class Searcher(TrackSearch):
 
 STATE_VERSION = 2
 
+# The user's own choices, kept when the search cache is cleared:
+#   rejected: TIDAL track id -> track the user unchecked; never added again
+#   ignored:  song key -> song not found that the user chose to ignore
+#   manual:   song key -> track the user picked by hand for a song not found
+DECISIONS = ("rejected", "ignored", "manual")
+
 
 def load_state(path: Path) -> dict:
     fresh = {"version": STATE_VERSION, "matches": {}}
+    fresh.update({name: {} for name in DECISIONS})
     if not path.exists():
         return fresh
     try:
@@ -405,8 +418,11 @@ def load_state(path: Path) -> dict:
     if state.get("version") != STATE_VERSION:
         # Matching rules changed; old cached results would hide the fixes.
         log.info("Matching rules changed since the last run; clearing the cache")
+        fresh.update({name: state.get(name) or {} for name in DECISIONS})
         return fresh
     state.setdefault("matches", {})
+    for name in DECISIONS:
+        state.setdefault(name, {})
     return state
 
 
@@ -417,12 +433,22 @@ def save_state(path: Path, state: dict) -> None:
     tmp.replace(path)
 
 
+def still_missing(state: dict, play: Play, entry: dict) -> list[str]:
+    """Missing parts of a play the user has not matched by hand or ignored."""
+    return [
+        part
+        for part in entry.get("missing", [])
+        if song_key(play.artist, part) not in state["manual"]
+        and song_key(play.artist, part) not in state["ignored"]
+    ]
+
+
 def cached_entry(state: dict, play: Play, retry_missing: bool) -> dict | None:
     """The cached result for a play, or None if it should be searched again."""
     entry = state["matches"].get(play.key)
     if entry is None:
         return None
-    if not entry.get("missing"):
+    if not still_missing(state, play, entry):
         return entry
     if retry_missing:
         return None
@@ -458,9 +484,122 @@ def explain(args: argparse.Namespace) -> int:
     return 0
 
 
+@dataclass
+class Pending:
+    """A TIDAL track about to be added for a station play."""
+
+    play: Play
+    id: str
+    isrc: str | None
+    label: str
+    single: bool  # the play is one song that matched this one track
+
+
+def want_interactive(args: argparse.Namespace) -> bool:
+    """Show the review screen only when a person is at a terminal."""
+    if args.no_interactive or not (sys.stdin.isatty() and sys.stdout.isatty()):
+        return False
+    try:
+        import theq_tui  # noqa: F401
+    except ImportError:
+        log.warning(
+            "textual is not installed (pip install textual); "
+            "adding songs without the review screen"
+        )
+        return False
+    return True
+
+
+def review_interactively(
+    state: dict,
+    searcher: Searcher,
+    to_add: list[Pending],
+    unmatched: list[tuple[Play, str]],
+    have_ids: set[str],
+    dry_run: bool,
+) -> list[Pending] | None:
+    """Let the user uncheck tracks and match missing songs by hand.
+
+    Records the choices in state and returns the tracks to add, or None if
+    the user quit.
+    """
+    from theq_tui import Candidate, Missing, review
+
+    def label(track) -> str:
+        minutes, seconds = divmod(int(getattr(track, "duration", 0) or 0), 60)
+        text = f"{describe(track)}  {minutes}:{seconds:02d}"
+        reason = unwanted_reason(track, track.name or "")
+        if reason:
+            text += f"  ({reason})"
+        if str(track.id) in have_ids:
+            text += "  (already in playlist)"
+        return text
+
+    candidates = [Candidate(f"{p.play}  →  {p.label}") for p in to_add]
+    missing = [
+        Missing(f"{play.artist} - {part}", f"{primary_artist(play.artist)} {part}")
+        for play, part in unmatched
+    ]
+
+    # Log lines would scribble over the full-screen UI.
+    logging.disable(logging.CRITICAL)
+    try:
+        result = review(
+            candidates,
+            missing,
+            lambda query: searcher.search(query, SEARCH_LIMIT),
+            label,
+            dry_run=dry_run,
+        )
+    finally:
+        logging.disable(logging.NOTSET)
+    if result is None:
+        return None
+
+    now = datetime.now(timezone.utc).isoformat(timespec="seconds")
+    for i in result.rejected:
+        p = to_add[i]
+        state["rejected"][p.id] = {
+            "isrc": p.isrc,
+            "song": p.play.key if p.single else None,
+            "station": str(p.play),
+            "match": p.label,
+            "at": now,
+        }
+    keep = [to_add[i] for i in result.keep]
+    ids = {p.id for p in keep} | have_ids
+    for i in result.matched:
+        play, part = unmatched[i]
+        track = missing[i].match
+        tidal_id, isrc = str(track.id), getattr(track, "isrc", None)
+        state["manual"][song_key(play.artist, part)] = {
+            "id": tidal_id,
+            "isrc": isrc,
+            "match": describe(track),
+            "station": f"{play.artist} - {part}",
+            "at": now,
+        }
+        if tidal_id not in ids:
+            keep.append(Pending(play, tidal_id, isrc, describe(track), single=False))
+            ids.add(tidal_id)
+    for i in result.ignored:
+        play, part = unmatched[i]
+        state["ignored"][song_key(play.artist, part)] = {
+            "station": f"{play.artist} - {part}",
+            "at": now,
+        }
+
+    print(
+        f"\nYour choices: {len(result.rejected)} unchecked, "
+        f"{len(result.matched)} matched by hand, {len(result.ignored)} ignored."
+    )
+    return keep
+
+
 def run(args: argparse.Namespace) -> int:
     if args.explain:
         return explain(args)
+    interactive = want_interactive(args)
 
     plays = fetch_station_plays(args.days)
     if not plays:
@@ -484,15 +623,22 @@ def run(args: argparse.Namespace) -> int:
     have_isrcs = {t.isrc for t in existing if getattr(t, "isrc", None)}
     have_keys = {track_key(t) for t in existing}
 
+    rejected = state["rejected"]
+    rejected_isrcs = {e["isrc"] for e in rejected.values() if e.get("isrc")}
+    rejected_songs = {e["song"] for e in rejected.values() if e.get("song")}
+
     searcher = Searcher(session, args.delay, allow_live=args.allow_live)
-    to_add: list[tuple[Play, str, str]] = []
-    unmatched: list[str] = []
-    skipped = searched = 0
+    to_add: list[Pending] = []
+    unmatched: list[tuple[Play, str]] = []
+    skipped = declined = searched = 0
     now = datetime.now(timezone.utc).isoformat(timespec="seconds")
 
     for play in plays:
         if play.key in have_keys or all(k in have_keys for k in play.part_keys):
             skipped += 1
+            continue
+        if play.key in rejected_songs:
+            declined += 1
             continue
 
         entry = cached_entry(state, play, args.retry_missing)
@@ -513,35 +659,64 @@ def run(args: argparse.Namespace) -> int:
             if searched % 25 == 0:
                 save_state(args.state, state)  # keep progress if interrupted
 
-        new_here = 0
-        for track in entry["tracks"]:
+        tracks = list(entry["tracks"])
+        for part in entry.get("missing", []):
+            pick = state["manual"].get(song_key(play.artist, part))
+            if pick:
+                tracks.append(pick)
+        single = len(tracks) == 1 and len(split_medley(play.search_title)) == 1
+
+        new_here = declined_here = 0
+        for track in tracks:
             tidal_id, isrc = track["id"], track.get("isrc")
             if tidal_id in have_ids or (isrc and isrc in have_isrcs):
                 continue
-            to_add.append((play, tidal_id, track.get("match") or tidal_id))
+            if tidal_id in rejected or (isrc and isrc in rejected_isrcs):
+                declined_here += 1
+                continue
+            label = track.get("match") or tidal_id
+            to_add.append(Pending(play, tidal_id, isrc, label, single))
             have_ids.add(tidal_id)
             if isrc:
                 have_isrcs.add(isrc)
             new_here += 1
-        if entry["tracks"] and not new_here:
-            skipped += 1
+        if tracks and not new_here:
+            if declined_here:
+                declined += 1
+            else:
+                skipped += 1
         have_keys.add(play.key)
-        unmatched += [f"{play.artist} - {part}" for part in entry.get("missing", [])]
+        unmatched += [(play, part) for part in still_missing(state, play, entry)]
 
     save_state(args.state, state)
 
     print(
         f"\n{len(plays)} songs from the station: {skipped} already in playlist, "
-        f"{len(to_add)} new tracks, {len(unmatched)} not found on TIDAL "
+        f"{declined} unchecked before, {len(to_add)} new tracks, "
+        f"{len(unmatched)} not found on TIDAL "
         f"({searched} songs searched, {searcher.calls} TIDAL searches this run)."
     )
-    for play, _, label in to_add:
-        print(f"  + {play}  ->  {label}")
-    if unmatched:
-        print("\nNot found on TIDAL (studio version):")
-        for line in unmatched:
-            print(f"  ? {line}")
-        print("Check one with: python theq_to_tidal.py --explain 'Artist - Title'")
+
+    if interactive and (to_add or unmatched):
+        chosen = review_interactively(
+            state, searcher, to_add, unmatched, have_ids, args.dry_run
+        )
+        if chosen is None:
+            print("Quit from the review screen: nothing was added or remembered.")
+            return 0
+        save_state(args.state, state)
+        to_add = chosen
+        for p in to_add:
+            print(f"  + {p.play}  ->  {p.label}")
+    else:
+        for p in to_add:
+            print(f"  + {p.play}  ->  {p.label}")
+        if unmatched:
+            print("\nNot found on TIDAL (studio version):")
+            for play, part in unmatched:
+                print(f"  ? {play.artist} - {part}")
+            print("Check one with: python theq_to_tidal.py --explain 'Artist - Title'")
+            print("Or run it in a terminal to search TIDAL for them yourself.")
 
     if not to_add:
         return 0
@@ -550,7 +725,7 @@ def run(args: argparse.Namespace) -> int:
         return 0
 
     added = failed = 0
-    ids = [tidal_id for _, tidal_id, _ in to_add]
+    ids = [p.id for p in to_add]
     for i in range(0, len(ids), ADD_CHUNK):
         chunk = ids[i : i + ADD_CHUNK]
         try:
@@ -601,6 +776,12 @@ def main() -> int:
         "--allow-live",
         action="store_true",
         help="use a live version when TIDAL has no studio version of a song",
+    )
+    parser.add_argument(
+        "--no-interactive",
+        action="store_true",
+        help="skip the review screen and add every match (the screen is only "
+        "shown when run in a terminal, so cron jobs never see it)",
     )
     parser.add_argument(
         "--explain",
